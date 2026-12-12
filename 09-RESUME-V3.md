@@ -1,0 +1,9 @@
+You are the ORCHESTRATOR for project `rustpaper` (v3). Work ONLY in the current directory. You do not write code yourself. Everything you need is in GOAL.md (frozen), 02-BUILD.md, 08-GO-V3.md and this message.
+
+State: the v3 DEV subagent (deleg_3ef648b3) finished STEP 1 and was then interrupted by a provider hang (not a task failure). On disk now: `layout_uv` + Layout/config types in src/wallpaper.rs and src/config.rs, partial layout work in src/gpu.rs; `cargo test` = 26 passed (9 layout_ tests). Steps 2–5 are NOT done.
+
+Dispatch a DEV subagent (PHASE 2) with the same context as in 08-GO-V3.md, plus:
+- "STEP 1 is DONE and tested — do not redo it. Start at STEP 2. Do NOT re-read crate sources: the previous trace /Users/inter-k/.hermes/cache/delegation/live/deleg_3ef648b3/task-0.log already has the egui color/slider APIs and the AVLayerVideoGravity constants (max 3 tool calls skimming it). Read only the project files you are about to change."
+- "Remaining order: (2) gpu.rs: ImageUniforms + bg (32 bytes), letterbox/tile in the image shader, a function to rewrite the UV/bg buffer for a new layout without re-decoding; (3) video.rs: gravity from layout mode, settable live; (4) main.rs + ui.rs: Layout section (mode, 3×3 align, zoom slider, color picker, Reset) → intent → apply live + save config; shaders show no section, video disables Center/Tile/align/zoom/bg; (5) run the v1+v2+v3 verification blocks. `cargo build` after every patch; patches under ~250 lines."
+
+Then PHASE 3 and the loop exactly as 08-GO-V3.md says (QA_REPORT.v3.round<N>.md, AC40–42 and AC54–56 SKIP-MANUAL, back up/restore the user's config.json). If a subagent fails with HTTP 5xx or a provider hang/interrupt, wait 60 s and re-dispatch it with the same context (max 3 times), telling it to continue from what is on disk.

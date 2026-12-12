@@ -7,7 +7,7 @@
 use std::path::Path;
 use std::sync::Arc;
 
-use anyhow::{Context, bail};
+use anyhow::{bail, Context};
 use tray_icon::menu::{CheckMenuItem, Menu, MenuEvent, MenuItem, PredefinedMenuItem};
 use tray_icon::{Icon, TrayIcon, TrayIconBuilder};
 use winit::event_loop::EventLoopProxy;
@@ -85,6 +85,22 @@ fn build_menu(library: &Path, active: &Path, paused: bool, fps: u32) -> anyhow::
         true,
         None,
     ))?;
+    // F8: opens the egui library window (inserted after "Open Wallpapers
+    // Folder"; the v1 items and their order are unchanged).
+    menu.append(&MenuItem::with_id(
+        "open_library",
+        "Open Library…",
+        true,
+        None,
+    ))?;
+    // F15: sets the currently applied wallpaper as the desktop (lock/login
+    // screen) picture on every screen.
+    menu.append(&MenuItem::with_id(
+        "set_lockscreen",
+        "Set Current as Lock Screen",
+        true,
+        None,
+    ))?;
     menu.append(&PredefinedMenuItem::separator())?;
     menu.append(&MenuItem::with_id(
         "toggle_pause",
@@ -120,7 +136,7 @@ fn build_icon() -> anyhow::Result<Icon> {
 /// Open the library folder in Finder (F3 item 2). Main thread only.
 pub fn open_wallpapers_folder(library: &Path) -> anyhow::Result<()> {
     use objc2_app_kit::NSWorkspace;
-    use objc2_foundation::{NSURL, NSString};
+    use objc2_foundation::{NSString, NSURL};
 
     let path = NSString::from_str(library.to_string_lossy().as_ref());
     let url = NSURL::fileURLWithPath(&path);

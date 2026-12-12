@@ -4,11 +4,17 @@
 //! CLI (parsed by hand, F7):
 //! - `rustpaper --list` — print `<kind>\t<absolute path>` per library wallpaper
 //! - `rustpaper --wallpaper <path>` — start with that wallpaper
+//! - `rustpaper --set-lockscreen <path>` — render + set the desktop picture
+//!   (lock/login screen) on every screen, without starting the event loop
+//! - `rustpaper --get-lockscreen` — print each screen's current desktop picture
 //! - `rustpaper` — start with the restored/default config
 
 mod config;
 mod gpu;
+mod library;
+mod thumbnails;
 mod tray;
+mod ui;
 mod video;
 mod wallpaper;
 mod window;
@@ -26,8 +32,9 @@ use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy}
 use winit::platform::macos::{ActivationPolicy, EventLoopBuilderExtMacOS};
 use winit::window::WindowId;
 
-use crate::config::Config;
+use crate::config::{Config, Layout};
 use crate::gpu::Gpu;
+use crate::ui::{LibraryUi, UiIntent};
 use crate::wallpaper::Kind;
 use crate::window::WallpaperWindow;
 
@@ -38,6 +45,8 @@ enum UserEvent {
     Menu(String),
     /// `NSApplicationDidChangeScreenParametersNotification` fired (F6).
     ScreenParametersChanged,
+    /// Background thumbnail generation finished (F10/AC35): repaint the grid.
+    ThumbnailsReady,
 }
 
 /// Global proxy used by the ObjC screen-parameter observer (window.rs).
@@ -54,7 +63,8 @@ fn main() -> anyhow::Result<()> {
     config::seed_library(&library).context("failed to seed the wallpaper library")?;
 
     match args.as_slice() {
-        [] => run(None),
+        [] => run(None, false),
+        ["--ui"] => run(None, true),
         ["--list"] => {
             for (kind, path) in config::list_wallpapers(&library)? {
                 println!("{}\t{}", kind.as_str(), path.display());
@@ -78,26 +88,140 @@ fn main() -> anyhow::Result<()> {
             let abs = candidate
                 .canonicalize()
                 .with_context(|| format!("failed to resolve {path}"))?;
-            run(Some(abs))
+            run(Some(abs), false)
+        }
+        // F15: render + set the desktop (lock/login screen) picture on every
+        // screen, without starting the event loop. Runs on the process main
+        // thread (NSWorkspace/NSScreen/AVAssetImageGenerator).
+        ["--set-lockscreen", path] => {
+            let candidate = Path::new(path);
+            if !candidate.exists() {
+                eprintln!("error: wallpaper path does not exist: {path}");
+                std::process::exit(2);
+            }
+            if !candidate.is_file() {
+                eprintln!("error: wallpaper path is not a regular file: {path}");
+                std::process::exit(2);
+            }
+            if wallpaper::kind_for_path(candidate).is_none() {
+                eprintln!("error: unsupported wallpaper extension: {path}");
+                std::process::exit(2);
+            }
+            let abs = candidate
+                .canonicalize()
+                .with_context(|| format!("failed to resolve {path}"))?;
+            let config = config::load(&library);
+            let layout = config.layout_for(&abs);
+            match set_lockscreen(&abs, &layout) {
+                Ok(lines) => {
+                    for (index, png) in lines {
+                        println!("screen {index}\t{}", png.display());
+                    }
+                    Ok(())
+                }
+                Err(e) => {
+                    eprintln!("error: {e:#}");
+                    std::process::exit(1);
+                }
+            }
+        }
+        // F15: print each screen's current desktop picture as
+        // `screen <i>\t<path>` (empty path when unset). QA saves/restores
+        // with this (§6 v4 block).
+        ["--get-lockscreen"] => {
+            match window::screen_count() {
+                Ok(count) => {
+                    for index in 0..count {
+                        let path = window::desktop_image_path(index)?
+                            .unwrap_or_default();
+                        println!("screen {index}\t{path}");
+                    }
+                    Ok(())
+                }
+                Err(e) => {
+                    eprintln!("error: {e:#}");
+                    std::process::exit(1);
+                }
+            }
         }
         _ => {
             eprintln!("error: unsupported arguments: {args:?}");
-            eprintln!("usage: rustpaper [--list | --wallpaper <path>]");
+            eprintln!(
+                "usage: rustpaper [--list | --wallpaper <path> | --ui | --set-lockscreen <path> | --get-lockscreen]"
+            );
             std::process::exit(2);
         }
     }
 }
 
-fn run(initial_wallpaper: Option<PathBuf>) -> anyhow::Result<()> {
+/// F15: render `path` as the desktop (lock/login screen) picture on every
+/// screen and set it via NSWorkspace. Returns one `(screen index, png path)`
+/// per screen for the `screen <i>\t<path>` output lines.
+///
+/// Main thread only (NSScreen/NSWorkspace/AVAssetImageGenerator): the CLI
+/// runs this on the process main thread; in-app callers go through the winit
+/// event loop. A failing invocation changes no screen's picture: every
+/// render happens before the first `setDesktopImageURL` call.
+fn set_lockscreen(path: &Path, layout: &Layout) -> anyhow::Result<Vec<(usize, PathBuf)>> {
+    let kind = wallpaper::kind_for_path(path).context("unsupported wallpaper extension")?;
+    let sizes = window::screen_pixel_sizes()?;
+    if sizes.is_empty() {
+        anyhow::bail!("no screens found");
+    }
+    let dir = library::lockscreen_dir();
+    std::fs::create_dir_all(&dir)
+        .with_context(|| format!("failed to create {}", dir.display()))?;
+    // Phase 1: render every screen. Nothing is set yet, so a failure here
+    // leaves all desktop pictures untouched (F15).
+    let mut rendered = Vec::with_capacity(sizes.len());
+    for (index, (width, height)) in sizes.iter().enumerate() {
+        let png = thumbnails::render_lockscreen_png(kind, path, layout, *width, *height)
+            .with_context(|| format!("failed to render screen {index}"))?;
+        let name = library::lockscreen_file_name(index, &png);
+        let dest = dir.join(&name);
+        std::fs::write(&dest, &png)
+            .with_context(|| format!("failed to write {}", dest.display()))?;
+        rendered.push((index, dest, name));
+    }
+    // Phase 2: set each screen, then delete that screen's older renders
+    // (files of other screens are kept).
+    let mut out = Vec::with_capacity(rendered.len());
+    for (index, dest, name) in rendered {
+        let url = window::lockscreen_file_url(&dest);
+        window::set_desktop_image_url(index, &url)?;
+        // NSWorkspace applies the picture asynchronously (the wallpaper
+        // daemon); `desktopImageURLForScreen:` can lag the set by a moment.
+        // Wait for the read-back to converge so an immediate `--get-lockscreen`
+        // (QA's AC63) reports the new path. A timeout is only a warning: the
+        // set itself already succeeded.
+        let want = dest.to_string_lossy().into_owned();
+        for _ in 0..50 {
+            match window::desktop_image_path(index) {
+                Ok(Some(got)) if got == want => break,
+                _ => std::thread::sleep(Duration::from_millis(100)),
+            }
+        }
+        if window::desktop_image_path(index).ok().flatten().as_deref() != Some(want.as_str()) {
+            log::warn!("desktop picture read-back for screen {index} did not converge");
+        }
+        library::lockscreen_cleanup_old(&dir, index, &name)
+            .context("failed to clean up old lockscreen files")?;
+        out.push((index, dest));
+    }
+    Ok(out)
+}
+
+fn run(initial_wallpaper: Option<PathBuf>, open_ui: bool) -> anyhow::Result<()> {
     let mut builder = EventLoop::<UserEvent>::with_user_event();
-    // No Dock icon (AC18).
+    // No Dock icon at launch (AC18); switches to Regular while the library
+    // window is visible (AC43).
     builder.with_activation_policy(ActivationPolicy::Accessory);
     let event_loop = builder.build().context("failed to build the event loop")?;
     let proxy = event_loop.create_proxy();
     // The ObjC screen observer forwards notifications through this proxy.
     let _ = SCREEN_PROXY.set(proxy.clone());
 
-    let mut app = App::new(initial_wallpaper);
+    let mut app = App::new(initial_wallpaper, open_ui, proxy.clone());
     tray::install_menu_event_handler(&proxy);
 
     event_loop.run_app(&mut app)?;
@@ -119,10 +243,23 @@ struct App {
     start: Instant,
     next_frame: Instant,
     started: bool,
+    /// Open the library window at launch (`--ui`, F8).
+    open_ui: bool,
+    /// The library window, created lazily (F8).
+    library_ui: Option<LibraryUi>,
+    /// Last lock-screen (F15) error, shown as a red label in the library
+    /// window; `None` after a successful set.
+    lock_error: Option<String>,
+    /// Proxy used to wake the loop when background thumbnails finish (F10).
+    proxy: winit::event_loop::EventLoopProxy<UserEvent>,
 }
 
 impl App {
-    fn new(initial_wallpaper: Option<PathBuf>) -> Self {
+    fn new(
+        initial_wallpaper: Option<PathBuf>,
+        open_ui: bool,
+        proxy: winit::event_loop::EventLoopProxy<UserEvent>,
+    ) -> Self {
         let library = config::library_dir();
         let mut config = config::load(&library);
         let pending_persist = initial_wallpaper.is_some();
@@ -143,6 +280,10 @@ impl App {
             start: Instant::now(),
             next_frame: Instant::now(),
             started: false,
+            open_ui,
+            library_ui: None,
+            lock_error: None,
+            proxy,
         }
     }
 
@@ -162,8 +303,16 @@ impl App {
         let raw_display = raw_window_handle::HasDisplayHandle::display_handle(event_loop)
             .context("failed to get the display handle")?
             .as_raw();
-        self.windows =
-            window::create_windows(event_loop, kind, &path, self.gpu.as_mut(), raw_display)?;
+        // F13: the wallpaper's persisted layout frames the first draw.
+        let layout = self.config.layout_for(&path);
+        self.windows = window::create_windows(
+            event_loop,
+            kind,
+            &path,
+            &layout,
+            self.gpu.as_mut(),
+            raw_display,
+        )?;
 
         if self.tray.is_none() {
             self.tray = Some(
@@ -211,9 +360,13 @@ impl App {
 
     fn refresh_tray(&self) {
         if let (Some(tray), Some(path)) = (&self.tray, &self.active_path) {
-            if let Err(e) =
-                tray::refresh_tray(tray, &self.library, path, self.config.paused, self.config.fps)
-            {
+            if let Err(e) = tray::refresh_tray(
+                tray,
+                &self.library,
+                path,
+                self.config.paused,
+                self.config.fps,
+            ) {
                 log::warn!("failed to refresh the tray menu: {e:#}");
             }
         }
@@ -287,6 +440,18 @@ impl App {
                     log::warn!("failed to open the wallpapers folder: {e:#}");
                 }
             }
+            "open_library" => {
+                if let Err(e) = self.open_library(event_loop) {
+                    log::error!("failed to open the library window: {e:#}");
+                }
+            }
+            // F15: tray "Set Current as Lock Screen" — sets the currently
+            // applied wallpaper as the desktop picture on every screen.
+            "set_lockscreen" => {
+                if let Some(path) = self.active_path.clone() {
+                    self.apply_lockscreen(&path);
+                }
+            }
             "toggle_pause" => {
                 self.config.paused = !self.config.paused;
                 if let Err(e) = config::save(&self.config) {
@@ -295,6 +460,7 @@ impl App {
                 log::info!("paused = {}", self.config.paused);
                 self.refresh_tray();
                 self.poll_video();
+                self.sync_library_ui();
             }
             "toggle_fps" => {
                 self.config.fps = if self.config.fps == 30 { 60 } else { 30 };
@@ -303,6 +469,7 @@ impl App {
                 }
                 log::info!("fps = {}", self.config.fps);
                 self.refresh_tray();
+                self.sync_library_ui();
             }
             _ => {
                 if let Some(path) = id.strip_prefix("wp::") {
@@ -324,7 +491,280 @@ impl App {
                         log::error!("wallpaper switch failed: {e:#}");
                     }
                     self.refresh_tray();
+                    // F15: "Keep lock screen in sync" — every Apply path
+                    // also updates the lock screen.
+                    if self.config.lock_sync {
+                        if let Some(p) = self.active_path.clone() {
+                            self.apply_lockscreen(&p);
+                        }
+                    }
+                    self.sync_library_ui();
                 }
+            }
+        }
+    }
+
+    /// Open (or re-show) the library window and kick off thumbnail generation
+    /// (F8/AC35). Main thread only.
+    fn open_library(&mut self, event_loop: &ActiveEventLoop) -> anyhow::Result<()> {
+        let raw_display = raw_window_handle::HasDisplayHandle::display_handle(event_loop)
+            .context("failed to get the display handle")?
+            .as_raw();
+        if self.library_ui.is_none() {
+            let mut lib = LibraryUi::new(event_loop, raw_display)
+                .context("library window creation failed")?;
+            lib.set_playback(self.config.paused, self.config.fps);
+            lib.set_active(self.active_path.clone());
+            lib.set_layouts(&self.config.layouts);
+            lib.refresh_items();
+            self.library_ui = Some(lib);
+        }
+        if let Some(lib) = self.library_ui.as_mut() {
+            lib.set_playback(self.config.paused, self.config.fps);
+            lib.set_active(self.active_path.clone());
+            lib.set_layouts(&self.config.layouts);
+            lib.set_lock_state(self.config.lock_sync, self.lock_error.clone());
+            lib.show();
+        }
+        self.spawn_thumbnail_generation();
+        Ok(())
+    }
+
+    /// Mirror config/active state into the library window and request one
+    /// repaint so tray and window stay in sync within a frame (F12).
+    fn sync_library_ui(&mut self) {
+        if let Some(lib) = self.library_ui.as_mut() {
+            lib.set_playback(self.config.paused, self.config.fps);
+            lib.set_active(self.active_path.clone());
+            lib.set_layouts(&self.config.layouts);
+            lib.set_lock_state(self.config.lock_sync, self.lock_error.clone());
+            lib.repaint();
+        }
+    }
+
+    /// Handle one action produced by the library window (F9–F12).
+    fn handle_ui_intent(&mut self, event_loop: &ActiveEventLoop, intent: UiIntent) {
+        match intent {
+            UiIntent::Apply(path) => {
+                if !path.is_file() || wallpaper::kind_for_path(&path).is_none() {
+                    log::warn!(
+                        "ignoring apply for missing/unsupported file: {}",
+                        path.display()
+                    );
+                    return;
+                }
+                self.config.wallpaper = path.clone();
+                if let Err(e) = config::save(&self.config) {
+                    log::warn!("failed to save config: {e:#}");
+                }
+                self.active_path = Some(path);
+                if let Err(e) = self.setup(event_loop) {
+                    log::error!("wallpaper switch failed: {e:#}");
+                }
+                self.refresh_tray();
+                // F15: "Keep lock screen in sync" — every Apply path also
+                // updates the lock screen.
+                if self.config.lock_sync {
+                    if let Some(p) = self.active_path.clone() {
+                        self.apply_lockscreen(&p);
+                    }
+                }
+                self.sync_library_ui();
+            }
+            UiIntent::TogglePause => {
+                self.config.paused = !self.config.paused;
+                if let Err(e) = config::save(&self.config) {
+                    log::warn!("failed to save config: {e:#}");
+                }
+                self.refresh_tray();
+                self.poll_video();
+                self.sync_library_ui();
+            }
+            UiIntent::SetFps(fps) => {
+                self.config.fps = fps;
+                if let Err(e) = config::save(&self.config) {
+                    log::warn!("failed to save config: {e:#}");
+                }
+                self.refresh_tray();
+                self.sync_library_ui();
+            }
+            UiIntent::OpenFolder => {
+                if let Err(e) = tray::open_wallpapers_folder(&self.library) {
+                    log::warn!("failed to open the wallpapers folder: {e:#}");
+                }
+            }
+            UiIntent::Import => self.import_dialog(),
+            UiIntent::Refresh => {
+                if let Some(lib) = self.library_ui.as_mut() {
+                    lib.refresh_items();
+                }
+                self.spawn_thumbnail_generation();
+                self.sync_library_ui();
+            }
+            UiIntent::ImportDropped(path) => self.import_path(path),
+            UiIntent::SetLayout(path, layout) => self.set_layout(path, layout),
+            // F15: "Set as Lock Screen" for the selected wallpaper.
+            UiIntent::SetLockScreen(path) => self.apply_lockscreen(&path),
+            // F15: "Keep lock screen in sync" checkbox — persisted to
+            // config.json (AC58/AC65).
+            UiIntent::SetLockSync(on) => {
+                self.config.lock_sync = on;
+                if let Err(e) = config::save(&self.config) {
+                    log::warn!("failed to save config: {e:#}");
+                }
+                self.sync_library_ui();
+            }
+        }
+    }
+
+    /// F14: persist a layout change and, when the edited wallpaper is the
+    /// ACTIVE one, apply it live with NO re-decode: images rewrite their
+    /// UV/bg uniform buffer and re-render once; videos set the
+    /// `AVPlayerLayer` video gravity. Config is saved immediately.
+    fn set_layout(&mut self, path: PathBuf, layout: Layout) {
+        self.config
+            .layouts
+            .insert(path.to_string_lossy().into_owned(), layout);
+        if let Err(e) = config::save(&self.config) {
+            log::warn!("failed to save config: {e:#}");
+        }
+        let is_active = self.active_path.as_deref() == Some(path.as_path());
+        if is_active {
+            match self.kind {
+                Some(Kind::Image) => {
+                    if let Some(gpu) = self.gpu.as_mut() {
+                        for w in self.windows.iter_mut() {
+                            let size = w.window.inner_size();
+                            if size.width == 0 || size.height == 0 {
+                                continue;
+                            }
+                            if let Some(image_gpu) = w.image_gpu.as_mut() {
+                                // No re-decode / texture re-upload: only the
+                                // uniform buffer is rewritten (AC52).
+                                if let Err(e) = gpu.update_image_layout(
+                                    image_gpu,
+                                    &self.config.layout_for(&path),
+                                    size.width,
+                                    size.height,
+                                ) {
+                                    log::warn!("image layout update failed: {e:#}");
+                                }
+                            }
+                        }
+                    }
+                    self.render_images();
+                }
+                Some(Kind::Video) => {
+                    // Main thread (event loop): gravity only, no re-decode.
+                    for w in self.windows.iter_mut() {
+                        if let Some(video) = w.video.as_mut() {
+                            video.set_gravity(self.config.layout_for(&path).mode);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        self.sync_library_ui();
+    }
+
+    /// F15: render `path` as the desktop (lock/login screen) picture on
+    /// every screen via NSWorkspace. Runs on the main thread (event loop).
+    /// Errors are stored for the library window's red label and logged —
+    /// never a crash.
+    fn apply_lockscreen(&mut self, path: &Path) {
+        let layout = self.config.layout_for(path);
+        match set_lockscreen(path, &layout) {
+            Ok(lines) => {
+                self.lock_error = None;
+                log::info!(
+                    "lock screen set on {} screen(s) from {}",
+                    lines.len(),
+                    path.display()
+                );
+            }
+            Err(e) => {
+                let msg = format!("{e:#}");
+                log::error!("lock screen set failed: {msg}");
+                self.lock_error = Some(msg);
+            }
+        }
+        self.sync_library_ui();
+    }
+
+    /// Generate thumbnails for every library wallpaper that lacks one (F10/
+    /// AC35). Image/shader work runs on a background thread; video needs the
+    /// main thread (`AVAssetImageGenerator`) so it is generated here.
+    fn spawn_thumbnail_generation(&self) {
+        let items = match config::list_wallpapers(&self.library) {
+            Ok(items) => items,
+            Err(e) => {
+                log::warn!("failed to list wallpapers for thumbnails: {e:#}");
+                return;
+            }
+        };
+        let mut jobs = Vec::new();
+        for (kind, path) in items {
+            if thumbnails::is_cached(&path) {
+                continue;
+            }
+            if kind == Kind::Video {
+                if let Some(dest) = thumbnails::cache_path_for(&path) {
+                    if let Err(e) = thumbnails::generate(kind, &path, &dest) {
+                        log::warn!("video thumbnail failed for {}: {e:#}", path.display());
+                    }
+                }
+            } else {
+                jobs.push((kind, path));
+            }
+        }
+        if jobs.is_empty() {
+            return;
+        }
+        let proxy = self.proxy.clone();
+        std::thread::spawn(move || {
+            let mut generated = false;
+            for (kind, path) in jobs {
+                if let Some(dest) = thumbnails::cache_path_for(&path) {
+                    match thumbnails::generate(kind, &path, &dest) {
+                        Ok(()) => generated = true,
+                        Err(e) => {
+                            log::warn!("thumbnail failed for {}: {e:#}", path.display());
+                        }
+                    }
+                }
+            }
+            if generated {
+                // Wake the event loop so the grid picks up the new images.
+                let _ = proxy.send_event(UserEvent::ThumbnailsReady);
+            }
+        });
+    }
+
+    /// F11 "Import…": native picker filtered to wallpaper extensions.
+    fn import_dialog(&mut self) {
+        let picked = rfd::FileDialog::new()
+            .add_filter("Wallpapers", &["png", "jpg", "jpeg", "wgsl", "mp4", "mov"])
+            .set_directory(self.library.clone())
+            .pick_file();
+        if let Some(path) = picked {
+            self.import_path(path);
+        }
+    }
+
+    /// Copy `src` into the library and refresh the grid + thumbnails (F11).
+    fn import_path(&mut self, src: PathBuf) {
+        match library::import_file(&src, &self.library) {
+            Ok(dest) => {
+                log::info!("imported {} -> {}", src.display(), dest.display());
+                if let Some(lib) = self.library_ui.as_mut() {
+                    lib.refresh_items();
+                }
+                self.spawn_thumbnail_generation();
+                self.sync_library_ui();
+            }
+            Err(e) => {
+                log::warn!("import failed for {}: {e:#}", src.display());
             }
         }
     }
@@ -339,6 +779,13 @@ impl ApplicationHandler<UserEvent> for App {
         if let Err(e) = self.setup(event_loop) {
             log::error!("setup failed: {e:#}");
             event_loop.exit();
+            return;
+        }
+        // F8: `--ui` opens the library window at launch.
+        if self.open_ui {
+            if let Err(e) = self.open_library(event_loop) {
+                log::error!("failed to open the library window: {e:#}");
+            }
         }
     }
 
@@ -351,6 +798,12 @@ impl ApplicationHandler<UserEvent> for App {
                     log::error!("window rebuild failed: {e:#}");
                 }
             }
+            UserEvent::ThumbnailsReady => {
+                // F10/AC35: thumbnails landed on disk; repaint the grid once.
+                if let Some(lib) = self.library_ui.as_mut() {
+                    lib.repaint();
+                }
+            }
         }
     }
 
@@ -360,24 +813,47 @@ impl ApplicationHandler<UserEvent> for App {
         window_id: WindowId,
         event: WindowEvent,
     ) {
+        // F8–F12: the library window's events go to the egui UI; wallpaper
+        // windows keep their v1 handling below.
+        if self
+            .library_ui
+            .as_ref()
+            .is_some_and(|lib| lib.window_id() == window_id)
+        {
+            let mut intents = Vec::new();
+            if let Some(lib) = self.library_ui.as_mut() {
+                lib.handle_event(&event);
+                intents = lib.drain_intents();
+            }
+            for intent in intents {
+                self.handle_ui_intent(event_loop, intent);
+            }
+            return;
+        }
         match event {
             WindowEvent::Resized(size) => {
                 let width = size.width.max(1);
                 let height = size.height.max(1);
-                let Some(idx) = self.windows.iter().position(|w| w.window.id() == window_id)
-                else {
+                let Some(idx) = self.windows.iter().position(|w| w.window.id() == window_id) else {
                     return;
                 };
                 match self.kind {
                     Some(Kind::Image) => {
-                        if let (Some(gpu), Some(w)) =
-                            (self.gpu.as_mut(), self.windows.get_mut(idx))
+                        // F13: rebuild the bind group with the active
+                        // wallpaper's persisted layout (no re-decode).
+                        let layout = self
+                            .active_path
+                            .as_ref()
+                            .map(|p| self.config.layout_for(p))
+                            .unwrap_or_default();
+                        if let (Some(gpu), Some(w)) = (self.gpu.as_mut(), self.windows.get_mut(idx))
                         {
                             if let Some(surface) = w.surface.as_ref() {
                                 if let Err(e) = gpu.configure_surface(surface, width, height) {
                                     log::warn!("surface reconfigure failed: {e:#}");
                                 }
-                                if let Ok(image_gpu) = gpu.create_image_bind_group(width, height)
+                                if let Ok(image_gpu) =
+                                    gpu.create_image_bind_group(&layout, width, height)
                                 {
                                     w.image_gpu = Some(image_gpu);
                                 }
@@ -387,8 +863,7 @@ impl ApplicationHandler<UserEvent> for App {
                         self.render_images();
                     }
                     Some(Kind::Shader) => {
-                        if let (Some(gpu), Some(w)) =
-                            (self.gpu.as_mut(), self.windows.get_mut(idx))
+                        if let (Some(gpu), Some(w)) = (self.gpu.as_mut(), self.windows.get_mut(idx))
                         {
                             if let Some(surface) = w.surface.as_ref() {
                                 if let Err(e) = gpu.configure_surface(surface, width, height) {

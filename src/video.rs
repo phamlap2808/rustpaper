@@ -11,10 +11,35 @@ use objc2::rc::Retained;
 use objc2::MainThreadMarker;
 use objc2_app_kit::NSView;
 use objc2_av_foundation::{
-    AVAsset, AVLayerVideoGravityResizeAspectFill, AVPlayerItem, AVPlayerLayer, AVPlayerLooper,
+    AVAsset, AVLayerVideoGravity, AVLayerVideoGravityResize, AVLayerVideoGravityResizeAspect,
+    AVLayerVideoGravityResizeAspectFill, AVPlayerItem, AVPlayerLayer, AVPlayerLooper,
     AVQueuePlayer,
 };
-use objc2_foundation::{NSURL, NSString};
+use objc2_foundation::{NSString, NSURL};
+
+use crate::wallpaper::ScaleMode;
+
+/// Map a layout scale mode to its AVFoundation video gravity
+/// (F13/AC48): fill → ResizeAspectFill (the default), fit →
+/// ResizeAspect, stretch → Resize. `center`/`tile` are not honored for
+/// video (their UI controls are disabled) and fall back to fill.
+fn gravity_for_mode(mode: ScaleMode) -> &'static AVLayerVideoGravity {
+    // SAFETY: the AVFoundation video-gravity constants are always non-null.
+    let gravity = match mode {
+        ScaleMode::Fit => unsafe { AVLayerVideoGravityResizeAspect },
+        ScaleMode::Stretch => unsafe { AVLayerVideoGravityResize },
+        _ => unsafe { AVLayerVideoGravityResizeAspectFill },
+    };
+    // SAFE: the AVFoundation video-gravity constants are always non-null.
+    gravity.unwrap()
+}
+
+/// Set the layer's video gravity from the wallpaper's layout mode
+/// (F13/AC48). Main thread only.
+fn set_layer_gravity(layer: &AVPlayerLayer, mode: ScaleMode) {
+    // SAFETY: setting a valid video gravity on an existing layer.
+    unsafe { layer.setVideoGravity(gravity_for_mode(mode)) };
+}
 
 /// A looping, muted video player attached to one wallpaper window.
 pub struct VideoPlayer {
@@ -29,39 +54,40 @@ pub struct VideoPlayer {
 
 impl VideoPlayer {
     /// Create a looping, muted player for `path` and attach its
-    /// `AVPlayerLayer` to `ns_view`'s layer. Main thread only.
-    pub fn new(ns_view: &NSView, path: &Path) -> anyhow::Result<Self> {
+    /// `AVPlayerLayer` to `ns_view`'s layer. The initial video gravity
+    /// follows the wallpaper's layout mode (F13/AC48; `fill` is the
+    /// default). Main thread only.
+    pub fn new(ns_view: &NSView, path: &Path, mode: ScaleMode) -> anyhow::Result<Self> {
         // SAFE: winit event loop callbacks always run on the main thread.
         let mtm = MainThreadMarker::new().expect("winit event loop runs on the main thread");
 
         // The content view must be layer-backed to host an AVPlayerLayer.
         ns_view.setWantsLayer(true);
 
-        let url = NSURL::fileURLWithPath(&NSString::from_str(
-            path.to_string_lossy().as_ref(),
-        ));
+        let url = NSURL::fileURLWithPath(&NSString::from_str(path.to_string_lossy().as_ref()));
         // SAFETY: `assetWithURL:` creates an asset for a local file URL.
         let asset = unsafe { AVAsset::assetWithURL(&url) };
-        let item =
-            unsafe { AVPlayerItem::playerItemWithAsset(&asset, mtm) };
+        let item = unsafe { AVPlayerItem::playerItemWithAsset(&asset, mtm) };
 
         let player = unsafe { AVQueuePlayer::new(mtm) };
         // SAFETY: the looper keeps `item` enqueued and looping in `player`.
-        let looper =
-            unsafe { AVPlayerLooper::playerLooperWithPlayer_templateItem(&player, &item) };
+        let looper = unsafe { AVPlayerLooper::playerLooperWithPlayer_templateItem(&player, &item) };
 
         // SAFETY: `playerLayerWithPlayer:` creates a layer bound to the player.
         let layer = unsafe { AVPlayerLayer::playerLayerWithPlayer(Some(&player)) };
-        // Aspect-fill so the video covers the whole screen (F2).
-        // SAFE: the AVFoundation video-gravity constant is always non-null.
-        let gravity = unsafe { AVLayerVideoGravityResizeAspectFill.unwrap() };
-        // SAFETY: setting a valid video gravity on a fresh layer.
-        unsafe { layer.setVideoGravity(gravity) };
+        // Gravity from the layout mode; the default `fill` covers the whole
+        // screen like v2 (F2/F13).
+        set_layer_gravity(&layer, mode);
 
         let view_layer = ns_view
             .layer()
             .context("content view has no layer after setWantsLayer(true)")?;
         resize_layer(&layer, &view_layer);
+        // Follow the content view's size from now on (screen/Retina changes).
+        layer.setAutoresizingMask(
+            objc2_quartz_core::CAAutoresizingMask::LayerWidthSizable
+                | objc2_quartz_core::CAAutoresizingMask::LayerHeightSizable,
+        );
         view_layer.addSublayer(&layer);
 
         // Muted, silent playback (F2).
@@ -88,6 +114,13 @@ impl VideoPlayer {
         }
     }
 
+    /// Change the video gravity live from a new layout mode (F14/AC52).
+    /// Main thread only; the video is never re-decoded and the layer frame
+    /// (set via `setFrame` + autoresizing) is untouched.
+    pub fn set_gravity(&self, mode: ScaleMode) {
+        set_layer_gravity(&self.layer, mode);
+    }
+
     /// Start/stop playback; no-op when already in the wanted state.
     /// Main thread only.
     pub fn set_playing(&mut self, play: bool) {
@@ -106,10 +139,11 @@ impl VideoPlayer {
     }
 }
 
-/// Size the player layer to the content view's layer bounds.
+/// Make the player layer cover the content view's layer exactly.
 ///
-/// The `CGRect` is copied straight out of the view's layer (never constructed
-/// here) so no CoreGraphics types need to be named.
+/// `setFrame` (not `setBounds`): bounds alone keeps position (0,0) with the
+/// default 0.5 anchor, so the video was centered on the corner and only a
+/// quarter of it showed.
 fn resize_layer(layer: &AVPlayerLayer, view_layer: &objc2_quartz_core::CALayer) {
-    layer.setBounds(view_layer.bounds());
+    layer.setFrame(view_layer.bounds());
 }

@@ -9,12 +9,17 @@ use std::path::Path;
 use anyhow::Context;
 use raw_window_handle::{HasWindowHandle, RawDisplayHandle};
 
+use crate::config::Layout;
+use crate::wallpaper::ScaleMode;
+
 /// WGSL for the image wallpaper pipeline: fullscreen triangle sampling the
-/// decoded image with aspect-fill UVs baked into a per-window uniform buffer.
+/// decoded image with per-layout UVs + bg color baked into a 32-byte
+/// per-window uniform buffer (F13).
 const IMAGE_WGSL: &str = r#"
 struct ImageUniforms {
     uv_scale: vec2<f32>,
     uv_offset: vec2<f32>,
+    bg: vec4<f32>,
 }
 
 @group(0) @binding(0) var<uniform> uniforms: ImageUniforms;
@@ -44,15 +49,30 @@ fn vs_main(@builtin(vertex_index) index: u32) -> VSOut {
 @fragment
 fn fs_main(in: VSOut) -> @location(0) vec4<f32> {
     let uv = in.uv * uniforms.uv_scale + uniforms.uv_offset;
+    // Letterbox/pillarbox/padding (F13): screen positions whose texture UV
+    // falls outside [0,1] show the layout's background color.
+    if (uv.x < 0.0 || uv.x > 1.0 || uv.y < 0.0 || uv.y > 1.0) {
+        return uniforms.bg;
+    }
     return textureSample(image_tex, image_sampler, uv);
+}
+
+// Tile entry point (F13/AC51): the image repeats at 1:1 pixels via fract(),
+// so the tile path never reaches the bg-outside-[0,1] branch above.
+@fragment
+fn fs_tile(in: VSOut) -> @location(0) vec4<f32> {
+    let uv = in.uv * uniforms.uv_scale + uniforms.uv_offset;
+    return textureSample(image_tex, image_sampler, fract(uv));
 }
 "#;
 
-/// Per-window image resources: aspect-fill UV buffer + bind group.
+/// Per-window image resources: 32-byte UV/bg uniform buffer + bind group.
 pub struct ImageGpu {
-    #[allow(dead_code)]
     uv_buffer: wgpu::Buffer,
     bind_group: wgpu::BindGroup,
+    /// True when the layout mode is Tile — rendered via the `fs_tile`
+    /// entry point, which never shows bg bars (F13/AC51).
+    tile: bool,
 }
 
 /// Shared GPU state: device/queue plus the pipelines and resources for the
@@ -70,6 +90,8 @@ pub struct Gpu {
     shader_bind_group: Option<wgpu::BindGroup>,
     // Image wallpaper.
     image_pipeline: Option<wgpu::RenderPipeline>,
+    /// Tile variant of the image pipeline (`fs_tile` entry point, F13).
+    image_tile_pipeline: Option<wgpu::RenderPipeline>,
     image_bind_group_layout: Option<wgpu::BindGroupLayout>,
     image_texture: Option<wgpu::Texture>,
     image_view: Option<wgpu::TextureView>,
@@ -105,6 +127,7 @@ impl Gpu {
             shader_uniform_buffer: None,
             shader_bind_group: None,
             image_pipeline: None,
+            image_tile_pipeline: None,
             image_bind_group_layout: None,
             image_texture: None,
             image_view: None,
@@ -154,22 +177,22 @@ impl Gpu {
         let caps = surface.get_capabilities(&self.adapter);
         if self.format.is_none() {
             self.format = Some(
-                [wgpu::TextureFormat::Bgra8UnormSrgb, wgpu::TextureFormat::Rgba8UnormSrgb]
-                    .into_iter()
-                    .find(|f| caps.formats.contains(f))
-                    .or_else(|| caps.formats.first().copied())
-                    .context("surface reports no formats")?,
+                [
+                    wgpu::TextureFormat::Bgra8UnormSrgb,
+                    wgpu::TextureFormat::Rgba8UnormSrgb,
+                ]
+                .into_iter()
+                .find(|f| caps.formats.contains(f))
+                .or_else(|| caps.formats.first().copied())
+                .context("surface reports no formats")?,
             );
         }
         let format = self.format.context("format not set")?;
-        let present_mode = [
-            wgpu::PresentMode::Mailbox,
-            wgpu::PresentMode::Fifo,
-        ]
-        .into_iter()
-        .find(|m| caps.present_modes.contains(m))
-        .or_else(|| caps.present_modes.first().copied())
-        .context("surface reports no present modes")?;
+        let present_mode = [wgpu::PresentMode::Mailbox, wgpu::PresentMode::Fifo]
+            .into_iter()
+            .find(|m| caps.present_modes.contains(m))
+            .or_else(|| caps.present_modes.first().copied())
+            .context("surface reports no present modes")?;
         let alpha_mode = if caps.alpha_modes.contains(&wgpu::CompositeAlphaMode::Auto) {
             wgpu::CompositeAlphaMode::Auto
         } else {
@@ -203,13 +226,17 @@ impl Gpu {
         if self.shader_pipeline.is_some() {
             return Ok(());
         }
-        let format = self.format.context("configure a surface before setting up shaders")?;
+        let format = self
+            .format
+            .context("configure a surface before setting up shaders")?;
         let source = std::fs::read_to_string(path)
             .with_context(|| format!("failed to read shader {}", path.display()))?;
-        let module = self.device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: None,
-            source: wgpu::ShaderSource::Wgsl(Cow::from(source)),
-        });
+        let module = self
+            .device
+            .create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: None,
+                source: wgpu::ShaderSource::Wgsl(Cow::from(source)),
+            });
         let bind_group_layout =
             self.device
                 .create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -225,13 +252,13 @@ impl Gpu {
                         count: None,
                     }],
                 });
-        let pipeline_layout =
-            self.device
-                .create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-                    label: None,
-                    bind_group_layouts: &[Some(&bind_group_layout)],
-                    immediate_size: 0,
-                });
+        let pipeline_layout = self
+            .device
+            .create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: None,
+                bind_group_layouts: &[Some(&bind_group_layout)],
+                immediate_size: 0,
+            });
         // Uniform layout (WGSL std): time: f32 @0, pad @4, resolution: vec2<f32> @8.
         let uniform_buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
             label: None,
@@ -244,9 +271,7 @@ impl Gpu {
             layout: &bind_group_layout,
             entries: &[wgpu::BindGroupEntry {
                 binding: 0,
-                resource: wgpu::BindingResource::Buffer(
-                    uniform_buffer.as_entire_buffer_binding(),
-                ),
+                resource: wgpu::BindingResource::Buffer(uniform_buffer.as_entire_buffer_binding()),
             }],
         });
         let pipeline = self
@@ -301,7 +326,9 @@ impl Gpu {
         if self.image_texture.is_some() {
             return Ok(());
         }
-        let format = self.format.context("configure a surface before loading images")?;
+        let format = self
+            .format
+            .context("configure a surface before loading images")?;
         let img = image::open(path)
             .with_context(|| format!("failed to decode image {}", path.display()))?;
         let rgba = img.to_rgba8();
@@ -321,7 +348,6 @@ impl Gpu {
             format: wgpu::TextureFormat::Rgba8UnormSrgb,
             usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
             view_formats: &[],
-            texture_binding_view_dimension: None,
         });
 
         // Upload with rows padded to wgpu's 256-byte row alignment.
@@ -363,7 +389,6 @@ impl Gpu {
             mip_level_count: None,
             base_array_layer: 0,
             array_layer_count: None,
-            swizzle: Default::default(),
         });
         self.image_sampler = Some(self.device.create_sampler(&wgpu::SamplerDescriptor {
             label: None,
@@ -383,15 +408,22 @@ impl Gpu {
         self.image_view = Some(view);
         self.image_size = Some((width, height));
         self.setup_image_pipeline(format)?;
-        log::debug!("image wallpaper loaded: {} ({}x{})", path.display(), width, height);
+        log::debug!(
+            "image wallpaper loaded: {} ({}x{})",
+            path.display(),
+            width,
+            height
+        );
         Ok(())
     }
 
     fn setup_image_pipeline(&mut self, format: wgpu::TextureFormat) -> anyhow::Result<()> {
-        let module = self.device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: None,
-            source: wgpu::ShaderSource::Wgsl(Cow::from(IMAGE_WGSL)),
-        });
+        let module = self
+            .device
+            .create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: None,
+                source: wgpu::ShaderSource::Wgsl(Cow::from(IMAGE_WGSL)),
+            });
         let bind_group_layout =
             self.device
                 .create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -425,97 +457,117 @@ impl Gpu {
                         },
                     ],
                 });
-        let pipeline_layout =
-            self.device
-                .create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-                    label: None,
-                    bind_group_layouts: &[Some(&bind_group_layout)],
-                    immediate_size: 0,
-                });
-        let pipeline = self
+        let pipeline_layout = self
             .device
-            .create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            .create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
                 label: None,
-                layout: Some(&pipeline_layout),
-                vertex: wgpu::VertexState {
-                    module: &module,
-                    entry_point: Some("vs_main"),
-                    compilation_options: Default::default(),
-                    buffers: &[],
-                },
-                primitive: wgpu::PrimitiveState {
-                    topology: wgpu::PrimitiveTopology::TriangleList,
-                    strip_index_format: None,
-                    front_face: wgpu::FrontFace::Ccw,
-                    cull_mode: None,
-                    unclipped_depth: false,
-                    polygon_mode: wgpu::PolygonMode::Fill,
-                    conservative: false,
-                },
-                depth_stencil: None,
-                multisample: wgpu::MultisampleState {
-                    count: 1,
-                    mask: !0,
-                    alpha_to_coverage_enabled: false,
-                },
-                fragment: Some(wgpu::FragmentState {
-                    module: &module,
-                    entry_point: Some("fs_main"),
-                    compilation_options: Default::default(),
-                    targets: &[Some(wgpu::ColorTargetState {
-                        format,
-                        blend: None,
-                        write_mask: wgpu::ColorWrites::ALL,
-                    })],
-                }),
-                multiview_mask: None,
-                cache: None,
+                bind_group_layouts: &[Some(&bind_group_layout)],
+                immediate_size: 0,
             });
-        self.image_pipeline = Some(pipeline);
+        // Two pipelines share the module and layout: `fs_main` (bg outside
+        // [0,1]) and `fs_tile` (fract repeat, never bg) — F13/AC51.
+        let make_pipeline = |entry_point: &'static str| {
+            self.device
+                .create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                    label: None,
+                    layout: Some(&pipeline_layout),
+                    vertex: wgpu::VertexState {
+                        module: &module,
+                        entry_point: Some("vs_main"),
+                        compilation_options: Default::default(),
+                        buffers: &[],
+                    },
+                    primitive: wgpu::PrimitiveState {
+                        topology: wgpu::PrimitiveTopology::TriangleList,
+                        strip_index_format: None,
+                        front_face: wgpu::FrontFace::Ccw,
+                        cull_mode: None,
+                        unclipped_depth: false,
+                        polygon_mode: wgpu::PolygonMode::Fill,
+                        conservative: false,
+                    },
+                    depth_stencil: None,
+                    multisample: wgpu::MultisampleState {
+                        count: 1,
+                        mask: !0,
+                        alpha_to_coverage_enabled: false,
+                    },
+                    fragment: Some(wgpu::FragmentState {
+                        module: &module,
+                        entry_point: Some(entry_point),
+                        compilation_options: Default::default(),
+                        targets: &[Some(wgpu::ColorTargetState {
+                            format,
+                            blend: None,
+                            write_mask: wgpu::ColorWrites::ALL,
+                        })],
+                    }),
+                    multiview_mask: None,
+                    cache: None,
+                })
+        };
+        self.image_pipeline = Some(make_pipeline("fs_main"));
+        self.image_tile_pipeline = Some(make_pipeline("fs_tile"));
         self.image_bind_group_layout = Some(bind_group_layout);
         Ok(())
     }
 
-    /// Build the per-window image bind group with aspect-fill UVs for the
-    /// given window size (F2: `scale = max(win_w/img_w, win_h/img_h)`,
-    /// centered crop).
-    pub fn create_image_bind_group(&self, win_w: u32, win_h: u32) -> anyhow::Result<ImageGpu> {
-        let (img_w, img_h) = self.image_size.context("image not loaded")?;
-        let layout = self
+    /// Pack a layout into the 32-byte image uniform buffer: uv_scale @0,
+    /// uv_offset @8, bg: vec4<f32> @16 (F13/AC51). The bg color comes from
+    /// the layout's `#rrggbb` string; alpha is always 1.
+    fn image_uniform_data(&self, layout: &Layout, win_w: u32, win_h: u32) -> [u8; 32] {
+        let (img_w, img_h) = self.image_size.unwrap_or((1, 1));
+        let (uv_scale, uv_offset) = crate::wallpaper::layout_uv(
+            layout.mode,
+            layout.align,
+            layout.zoom,
+            img_w as f32,
+            img_h as f32,
+            win_w as f32,
+            win_h as f32,
+        );
+        let [r, g, b] = crate::wallpaper::parse_bg(&layout.bg);
+        let mut data = [0u8; 32];
+        data[0..4].copy_from_slice(&uv_scale[0].to_ne_bytes());
+        data[4..8].copy_from_slice(&uv_scale[1].to_ne_bytes());
+        data[8..12].copy_from_slice(&uv_offset[0].to_ne_bytes());
+        data[12..16].copy_from_slice(&uv_offset[1].to_ne_bytes());
+        data[16..20].copy_from_slice(&(r as f32 / 255.0).to_ne_bytes());
+        data[20..24].copy_from_slice(&(g as f32 / 255.0).to_ne_bytes());
+        data[24..28].copy_from_slice(&(b as f32 / 255.0).to_ne_bytes());
+        data[28..32].copy_from_slice(&1.0f32.to_ne_bytes());
+        data
+    }
+
+    /// Build the per-window image bind group for `layout` at the given
+    /// window size (F13). The UV math comes from the pure
+    /// [`crate::wallpaper::layout_uv`] (AC45); the tile flag picks the
+    /// `fs_tile` pipeline at render time.
+    pub fn create_image_bind_group(
+        &self,
+        layout: &Layout,
+        win_w: u32,
+        win_h: u32,
+    ) -> anyhow::Result<ImageGpu> {
+        self.image_size.context("image not loaded")?;
+        let layout_ref = self
             .image_bind_group_layout
             .as_ref()
             .context("image pipeline not set up")?;
         let texture_view = self.image_view.as_ref().context("image not loaded")?;
         let sampler = self.image_sampler.as_ref().context("image not loaded")?;
 
-        let af = crate::wallpaper::aspect_fill(
-            img_w as f32,
-            img_h as f32,
-            win_w as f32,
-            win_h as f32,
-        );
-        let drawn_w = img_w as f32 * af.scale;
-        let drawn_h = img_h as f32 * af.scale;
-        // screen_uv * uv_scale + uv_offset maps screen space onto the
-        // centered crop of the image in texture space.
-        let uv_scale = [win_w as f32 / drawn_w, win_h as f32 / drawn_h];
-        let uv_offset = [af.offset_x / drawn_w, af.offset_y / drawn_h];
-        let mut data = [0u8; 16];
-        data[0..4].copy_from_slice(&uv_scale[0].to_ne_bytes());
-        data[4..8].copy_from_slice(&uv_scale[1].to_ne_bytes());
-        data[8..12].copy_from_slice(&uv_offset[0].to_ne_bytes());
-        data[12..16].copy_from_slice(&uv_offset[1].to_ne_bytes());
-
+        let data = self.image_uniform_data(layout, win_w, win_h);
         let uv_buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
             label: None,
-            size: 16,
+            size: 32,
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
         self.queue.write_buffer(&uv_buffer, 0, &data);
         let bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: None,
-            layout,
+            layout: layout_ref,
             entries: &[
                 wgpu::BindGroupEntry {
                     binding: 0,
@@ -534,7 +586,26 @@ impl Gpu {
         Ok(ImageGpu {
             uv_buffer,
             bind_group,
+            tile: layout.mode == ScaleMode::Tile,
         })
+    }
+
+    /// Rewrite an existing image bind group's UV/bg uniform buffer for a
+    /// new layout WITHOUT re-decoding the image or re-uploading the texture
+    /// (F14/AC52 live apply). Only `queue.write_buffer` + the tile flag
+    /// change; the bind group stays valid and `render_image` picks the
+    /// `fs_tile` pipeline per draw when the flag is set.
+    pub fn update_image_layout(
+        &self,
+        image: &mut ImageGpu,
+        layout: &Layout,
+        win_w: u32,
+        win_h: u32,
+    ) -> anyhow::Result<()> {
+        let data = self.image_uniform_data(layout, win_w, win_h);
+        self.queue.write_buffer(&image.uv_buffer, 0, &data);
+        image.tile = layout.mode == ScaleMode::Tile;
+        Ok(())
     }
 
     /// Render one shader frame: write `time`/`resolution` uniforms, draw the
@@ -546,8 +617,14 @@ impl Gpu {
         height: u32,
         time: f32,
     ) -> anyhow::Result<()> {
-        let pipeline = self.shader_pipeline.as_ref().context("shader pipeline missing")?;
-        let bind_group = self.shader_bind_group.as_ref().context("shader bind group missing")?;
+        let pipeline = self
+            .shader_pipeline
+            .as_ref()
+            .context("shader pipeline missing")?;
+        let bind_group = self
+            .shader_bind_group
+            .as_ref()
+            .context("shader bind group missing")?;
         let uniform_buffer = self
             .shader_uniform_buffer
             .as_ref()
@@ -560,13 +637,18 @@ impl Gpu {
         self.draw(surface, pipeline, &[Some(bind_group)])
     }
 
-    /// Render one image frame (aspect-fill UVs are baked into the bind group).
-    pub fn render_image(
-        &self,
-        surface: &wgpu::Surface,
-        image: &ImageGpu,
-    ) -> anyhow::Result<()> {
-        let pipeline = self.image_pipeline.as_ref().context("image pipeline missing")?;
+    /// Render one image frame. The tile flag picks the `fs_tile` pipeline
+    /// (fract repeat, no bg bars); everything else uses `fs_main` (F13).
+    pub fn render_image(&self, surface: &wgpu::Surface, image: &ImageGpu) -> anyhow::Result<()> {
+        let pipeline = if image.tile {
+            self.image_tile_pipeline
+                .as_ref()
+                .context("tile image pipeline missing")?
+        } else {
+            self.image_pipeline
+                .as_ref()
+                .context("image pipeline missing")?
+        };
         self.draw(surface, pipeline, &[Some(&image.bind_group)])
     }
 
@@ -579,7 +661,8 @@ impl Gpu {
         bind_groups: &[Option<&wgpu::BindGroup>],
     ) -> anyhow::Result<()> {
         let surface_texture = match surface.get_current_texture() {
-            wgpu::CurrentSurfaceTexture::Success(st) | wgpu::CurrentSurfaceTexture::Suboptimal(st) => st,
+            wgpu::CurrentSurfaceTexture::Success(st)
+            | wgpu::CurrentSurfaceTexture::Suboptimal(st) => st,
             wgpu::CurrentSurfaceTexture::Occluded => {
                 log::debug!("surface occluded; skipping frame");
                 return Ok(());
@@ -589,18 +672,19 @@ impl Gpu {
                 return Ok(());
             }
         };
-        let view = surface_texture.texture.create_view(&wgpu::TextureViewDescriptor {
-            label: None,
-            format: None,
-            dimension: None,
-            usage: None,
-            aspect: wgpu::TextureAspect::All,
-            base_mip_level: 0,
-            mip_level_count: None,
-            base_array_layer: 0,
-            array_layer_count: None,
-            swizzle: Default::default(),
-        });
+        let view = surface_texture
+            .texture
+            .create_view(&wgpu::TextureViewDescriptor {
+                label: None,
+                format: None,
+                dimension: None,
+                usage: None,
+                aspect: wgpu::TextureAspect::All,
+                base_mip_level: 0,
+                mip_level_count: None,
+                base_array_layer: 0,
+                array_layer_count: None,
+            });
         let mut encoder = self
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });

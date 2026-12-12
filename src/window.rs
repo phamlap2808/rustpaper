@@ -7,20 +7,21 @@
 
 use std::path::Path;
 
-use anyhow::{Context, bail};
+use anyhow::{bail, Context};
 use objc2::rc::Retained;
 use objc2::runtime::{AnyClass, AnyObject, ClassBuilder, Sel};
 use objc2::sel;
 use objc2_app_kit::{
-    NSApplicationDidChangeScreenParametersNotification, NSView, NSWindow,
-    NSWindowCollectionBehavior, NSWindowLevel, NSWindowOcclusionState, NSWindowStyleMask, NSScreen,
+    NSApplicationDidChangeScreenParametersNotification, NSScreen, NSView, NSWindow,
+    NSWindowCollectionBehavior, NSWindowLevel, NSWindowOcclusionState, NSWindowStyleMask,
 };
-use objc2_foundation::{NSNotificationCenter, NSNotification};
+use objc2_foundation::{NSNotification, NSNotificationCenter};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use winit::dpi::{PhysicalPosition, PhysicalSize, Position, Size};
 use winit::event_loop::ActiveEventLoop;
 use winit::window::{Window, WindowAttributes};
 
+use crate::config::Layout;
 use crate::gpu::Gpu;
 use crate::video::VideoPlayer;
 use crate::wallpaper::Kind;
@@ -96,6 +97,7 @@ pub fn create_windows(
     event_loop: &ActiveEventLoop,
     kind: Kind,
     path: &Path,
+    layout: &Layout,
     mut gpu: Option<&mut Gpu>,
     raw_display: raw_window_handle::RawDisplayHandle,
 ) -> anyhow::Result<Vec<WallpaperWindow>> {
@@ -174,7 +176,8 @@ pub fn create_windows(
                     Kind::Shader => gpu.ensure_shader(path)?,
                     Kind::Image => {
                         gpu.ensure_image(path)?;
-                        entry.image_gpu = Some(gpu.create_image_bind_group(phys_w, phys_h)?);
+                        entry.image_gpu =
+                            Some(gpu.create_image_bind_group(layout, phys_w, phys_h)?);
                     }
                     Kind::Video => unreachable!("video handled above"),
                 }
@@ -182,9 +185,10 @@ pub fn create_windows(
             }
             Kind::Video => {
                 // F2: video is drawn natively by an AVPlayerLayer sublayer;
-                // no wgpu surface is created for video.
+                // no wgpu surface is created for video. The gravity follows
+                // the wallpaper's layout mode (F13/AC48).
                 let ns_view = ns_view_of(&entry.window)?;
-                entry.video = Some(VideoPlayer::new(ns_view, path)?);
+                entry.video = Some(VideoPlayer::new(ns_view, path, layout.mode)?);
             }
         }
         windows.push(entry);
@@ -241,4 +245,106 @@ pub fn register_screen_observer() -> anyhow::Result<Retained<AnyObject>> {
     }
     log::debug!("registered screen-parameter observer");
     Ok(observer)
+}
+
+// ---------------------------------------------------------------------------
+// F15: lock / login screen picture (NSWorkspace desktop picture).
+// ---------------------------------------------------------------------------
+
+/// Pixel size (width, height) of every screen: `NSScreen.frame` ×
+/// `backingScaleFactor` (F15/AC62), in `NSScreen::screens()` order.
+/// Main thread only (NSScreen is `MainThreadOnly`).
+pub fn screen_pixel_sizes() -> anyhow::Result<Vec<(u32, u32)>> {
+    // SAFE: CLI modes run on the process main thread; event-loop callbacks
+    // run on the main thread.
+    let mtm = objc2::MainThreadMarker::new()
+        .context("lock-screen screen enumeration must run on the main thread")?;
+    let screens = NSScreen::screens(mtm);
+    let mut out = Vec::new();
+    for screen in screens.iter() {
+        let frame = screen.frame();
+        let scale = screen.backingScaleFactor();
+        out.push((
+            ((frame.size.width * scale) as u32).max(1),
+            ((frame.size.height * scale) as u32).max(1),
+        ));
+    }
+    Ok(out)
+}
+
+/// Set `url` as the desktop picture of screen `index` via NSWorkspace
+/// (F15; no admin rights needed). Main thread only. NSWorkspace errors are
+/// returned as `anyhow` errors — never a crash.
+pub fn set_desktop_image_url(index: usize, url: &objc2_foundation::NSURL) -> anyhow::Result<()> {
+    use objc2::runtime::AnyObject;
+    use objc2_app_kit::{NSWorkspace, NSWorkspaceDesktopImageOptionKey};
+    use objc2_foundation::NSDictionary;
+
+    // SAFE: CLI modes run on the process main thread; event-loop callbacks
+    // run on the main thread.
+    let mtm = objc2::MainThreadMarker::new()
+        .context("setting the desktop picture must run on the main thread")?;
+    let screens = NSScreen::screens(mtm);
+    if index >= screens.len() {
+        anyhow::bail!("no screen at index {index}");
+    }
+    let screen = screens.objectAtIndex(index);
+    // Empty options dictionary: default scaling/clipping behavior.
+    let options = NSDictionary::<NSWorkspaceDesktopImageOptionKey, AnyObject>::new();
+    // SAFETY: `setDesktopImageURL:forScreen:options:error:` with a local
+    // file URL and an empty options dict on the main thread; failures are
+    // reported through the error pointer, which the binding converts to
+    // `Err(Retained<NSError>)`.
+    let result = unsafe {
+        NSWorkspace::sharedWorkspace().setDesktopImageURL_forScreen_options_error(
+            url,
+            &screen,
+            &options,
+        )
+    };
+    result.map_err(|e| {
+        anyhow::anyhow!(
+            "NSWorkspace setDesktopImageURL failed for screen {index}: {} (domain {})",
+            e.localizedDescription(),
+            e.domain()
+        )
+    })?;
+    log::debug!("desktop picture set on screen {index}");
+    Ok(())
+}
+
+/// The current desktop picture path of screen `index` (F15
+/// `--get-lockscreen`), via `desktopImageURLForScreen:`. `None` when the
+/// screen has no desktop picture. Main thread only.
+pub fn desktop_image_path(index: usize) -> anyhow::Result<Option<String>> {
+    use objc2_app_kit::NSWorkspace;
+
+    // SAFE: CLI modes run on the process main thread; event-loop callbacks
+    // run on the main thread.
+    let mtm = objc2::MainThreadMarker::new()
+        .context("reading the desktop picture must run on the main thread")?;
+    let screens = NSScreen::screens(mtm);
+    if index >= screens.len() {
+        anyhow::bail!("no screen at index {index}");
+    }
+    let screen = screens.objectAtIndex(index);
+    let Some(url) = NSWorkspace::sharedWorkspace().desktopImageURLForScreen(&screen) else {
+        return Ok(None);
+    };
+    Ok(url.path().map(|p| p.to_string()))
+}
+
+/// Number of screens (F15 `--get-lockscreen` output length). Main thread.
+pub fn screen_count() -> anyhow::Result<usize> {
+    // SAFE: CLI modes run on the process main thread; event-loop callbacks
+    // run on the main thread.
+    let mtm =
+        objc2::MainThreadMarker::new().context("screen enumeration must run on the main thread")?;
+    Ok(NSScreen::screens(mtm).len())
+}
+
+/// Build a file URL for a rendered lockscreen PNG (F15).
+pub fn lockscreen_file_url(path: &Path) -> objc2::rc::Retained<objc2_foundation::NSURL> {
+    use objc2_foundation::{NSString, NSURL};
+    NSURL::fileURLWithPath(&NSString::from_str(&path.to_string_lossy()))
 }
